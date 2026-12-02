@@ -225,7 +225,13 @@
     'FACILITY DOWN':'#FD7F20','ENGINEERING DOWN':'#990000',
   };
 
-  interface EventRow { event_time:string; machine_id:string; area:string; job_type:string; symptom:string; cause:string; tech:string; wait_min:number; repair_min:number; die_mask:string; lot_no:string; package_type:string; }
+  interface ParamChange { bond:string; param:string; before:string|null; after:string|null; }
+  interface EventRow { event_time:string; machine_id:string; area:string; job_type:string; symptom:string; cause:string; tech:string; wait_min:number; repair_min:number; die_mask:string; lot_no:string; package_type:string; action:string; param_changes:ParamChange[]; }
+
+  // 'Bond Force (2nd): 120 → 130' per changed parameter. Used by the tooltip and the CSV.
+  const changeLabel = (c: ParamChange) => `${c.param} (${c.bond}): ${c.before ?? '—'} → ${c.after ?? '—'}`;
+  const changesCsv = (cs: ParamChange[] | undefined) => (cs ?? []).map(changeLabel).join('; ');
+  const escHtmlAttr = (s: string) => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/\n/g,'&#10;');
 
   let evtTypes    = $state<string[]>(['M/C DOWN','SETUP','CONVERT','CHANGE CAP']);
   let evtMachine  = $state('');
@@ -276,9 +282,9 @@
   }
 
   function exportEvtCsv() {
-    const hdrs = ['Date/Time','Machine','Area','Job Type','Symptom','Cause','Tech','Wait (min)','Repair (min)','Package','Lot No.','Die Mask'];
+    const hdrs = ['Date/Time','Machine','Area','Job Type','Symptom','Cause','Tech','Wait (min)','Repair (min)','Package','Lot No.','Die Mask','Action','Parameter changes'];
     const esc = (v:unknown) => { const s=String(v??''); return s.includes(',')? `"${s.replace(/"/g,'""')}"`:s; };
-    const rows = evtRows.map(r=>[r.event_time.replace('T',' ').slice(0,16),r.machine_id,r.area,r.job_type,r.symptom,r.cause,r.tech,r.wait_min,r.repair_min,r.package_type??'',r.lot_no??'',r.die_mask??''].map(esc).join(','));
+    const rows = evtRows.map(r=>[r.event_time.replace('T',' ').slice(0,16),r.machine_id,r.area,r.job_type,r.symptom,r.cause,r.tech,r.wait_min,r.repair_min,r.package_type??'',r.lot_no??'',r.die_mask??'',r.action??'',changesCsv(r.param_changes)].map(esc).join(','));
     const stamp = new Date().toISOString().slice(0,16).replace('T','_').replace(':','');
     const blob = new Blob(['﻿'+[hdrs.join(','),...rows].join('\r\n')],{type:'text/csv;charset=utf-8;'});
     const url = URL.createObjectURL(blob); const a=document.createElement('a'); a.href=url; a.download=`events_${stamp}.csv`; a.click(); URL.revokeObjectURL(url);
@@ -294,6 +300,16 @@
       renderHtml:(v:unknown)=>{ const t=String(v??'—'); const s=t.replace(/"/g,'&quot;'); return `<span title="${s}" style="display:block;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${t}</span>`; } },
     { key:'cause',      label:'Cause',     width:'160px',
       renderHtml:(v:unknown)=>{ const t=String(v??'—'); const s=t.replace(/"/g,'&quot;'); return `<span title="${s}" style="display:block;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#6B3FA0">${t}</span>`; } },
+    { key:'action',     label:'Action',    width:'200px',
+      renderHtml:(v:unknown, row:EventRow)=>{
+        const act = String(v ?? '');
+        const cs = row.param_changes ?? [];
+        const isAdj = /adjust/i.test(act) && cs.length > 0;
+        // Adjust events with changed parameters: tooltip lists each change, before → after.
+        const tip = isAdj ? [act, ...cs.map(changeLabel)].join('\n') : act;
+        const style = isAdj ? 'color:var(--color-primary);font-weight:600;cursor:help' : '';
+        return `<span title="${escHtmlAttr(tip)}" style="display:block;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${style}">${escHtmlAttr(act || '—')}${isAdj ? ' ⓘ' : ''}</span>`;
+      } },
     { key:'tech',       label:'Tech',      width:'80px',  sortable:true },
     { key:'wait_min',   label:'Wait',      width:'62px',  align:'right' as const, sortable:true,
       renderHtml:(v:unknown)=>{ const m=Number(v); return `<span style="color:${m>60?'var(--color-accent-orange)':'inherit'}">${m}</span>`; } },
