@@ -169,7 +169,11 @@ export interface MachineUtilRaw {
 
 export const downtimeApi = {
   // Base-prefixed: this route has its own +server.ts that calls the backend (must reach SvelteKit's router).
-  detail: (p: FilterParams & { job_types?: JobType[]; limit?: number; drill_day?: string }) =>
+  detail: (p: FilterParams & {
+    job_types?: JobType[]; limit?: number; drill_day?: string;
+    machine?: string; symptom?: string; cause?: string;
+    lot_no?: string; die_mask?: string; package_type?: string;
+  }) =>
     apiFetch<DowntimeDetailPayload>(`${base}/api/downtime/detail${qs(p as Record<string, string | string[] | number | undefined>)}`),
 
   // Base-prefixed: proxies to the Rust backend's new top-machines endpoint

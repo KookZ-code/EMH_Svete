@@ -47,14 +47,25 @@
     shift: 'all' as 'all'|'day'|'night',
   });
 
+  // Charts follow the event text filters as they were at the last Search (snapshot, so unsearched
+  // edits in the input boxes do not change the charts). Job-type chips only drive the event table.
+  let evtQ = $state({ machine: '', symptom: '', cause: '', lot_no: '', die_mask: '', package_type: '' });
+  function snapshotTextFilters() {
+    evtQ = { machine: evtMachine.trim(), symptom: evtSymptom.trim(), cause: evtCause.trim(),
+             lot_no: evtLot.trim(), die_mask: evtDie.trim(), package_type: evtPkg.trim() };
+  }
+  function runSearch() { snapshotTextFilters(); loadAll(); searchEvents(); }
+
   async function fetchSection(types: JobType[]): Promise<SectionData> {
     const activeShift = drilldown?.shift ?? (filters.shift !== 'all' ? filters.shift : undefined);
+    const text = Object.fromEntries(Object.entries(evtQ).filter(([, v]) => v)) as Partial<typeof evtQ>;
     const res = await downtimeApi.detail({
       job_types: types,
       start: filters.start, end: filters.end,
       shift: activeShift,
       areas: filters.areas.length > 0 ? filters.areas : undefined,
       drill_day: drilldown?.day,
+      ...text,
     });
     if (res.error) return { ...empty(), loading:false, error:res.error.message };
     const d = res.data as { reason?:ReasonRow[]; machines_by_reason?:MachRow[]; daily_shift?:ShiftRow[]; kpi?:KpiData };
@@ -91,7 +102,17 @@
     const dayOpa   = activeShift === 'night' ? 0.22 : 1;
     const nightOpa = activeShift === 'day'   ? 0.22 : 1;
     return {
-      tooltip: { trigger:'axis', axisPointer:{type:'shadow'} },
+      // Tooltip: hours per shift plus that shift's event count (the bars themselves are hours).
+      tooltip: { trigger:'axis', axisPointer:{type:'shadow'},
+        formatter:(ps:Array<{axisValue:string;seriesName:string;value:number;color:string}>) => {
+          const day = ps[0]?.axisValue ?? '';
+          const lines = ps.map(p => {
+            const r = df.find(x => x.day === day && x.shift_name === p.seriesName);
+            const n = r ? ` <span style="color:var(--color-text-muted);font-size:11px">(${Number(r.events).toLocaleString()} events)</span>` : '';
+            return `<span style="color:${p.color}">●</span> ${p.seriesName}: <b>${(p.value||0).toFixed(1)}h</b>${n}`;
+          });
+          return `<b>${day}</b><br>${lines.join('<br>')}`;
+        } },
       legend: { data:['Day','Night'], top:0, textStyle:{fontSize:10} },
       grid:  { top:30, left:46, right:10, bottom:55 },
       xAxis: { type:'category', data:days, axisLabel:{rotate:35,fontSize:9,formatter:(v:string)=>v.slice(5)} },
@@ -161,21 +182,35 @@
     };
   }
 
+  // Bars = repair+wait hours per machine (h). Label and tooltip add the event count, same as the Pareto tooltip.
   function machineChart(sec: SectionData, color: string) {
-    const rows = sec.machines.slice(0, 15);
+    const rev = sec.machines.slice(0, 15).reverse(); // bottom-to-top order for the category axis
+    const hrs = (r: MachRow) => Number((r as {total_hours?:number}).total_hours ?? 0);
+    // total_events is absent until the backend returns it; then the count is left out instead of showing 0.
+    const evs = (r: MachRow) => (r as {total_events?:number}).total_events;
     return {
       tooltip: { trigger:'axis', axisPointer:{type:'shadow'},
-        formatter:(ps:Array<{name:string;value:number}>) =>
-          `${ps[0]?.name}: <b>${(ps[0]?.value||0).toLocaleString()} events</b>` },
-      grid: { top:8, left:82, right:52, bottom:8 },
-      xAxis: { type:'value', name:'events', nameTextStyle:{fontSize:9},
+        formatter:(ps:Array<{dataIndex:number}>) => {
+          const r = rev[ps[0]?.dataIndex ?? 0];
+          if (!r) return '';
+          const n = evs(r);
+          return `${r.code_machine}: <b>${hrs(r).toFixed(1)}h</b>` +
+            (n !== undefined ? ` <span style="color:var(--color-text-muted);font-size:11px">(${n.toLocaleString()} events)</span>` : '');
+        } },
+      grid: { top:8, left:82, right:110, bottom:8 },
+      xAxis: { type:'value', name:'hours', nameTextStyle:{fontSize:9},
         axisLabel:{fontSize:9, formatter:(v:number)=>v>=1000?`${(v/1000).toFixed(0)}k`:String(v)} },
-      yAxis: { type:'category', data:rows.map(r=>r.code_machine).reverse(), axisLabel:{fontSize:9} },
-      series: [{ name:'Events', type:'bar', barMaxWidth:20,
-        data: rows.map(r=>Number((r as {total_hours?:number}).total_hours??0)).reverse(),
+      yAxis: { type:'category', data:rev.map(r=>r.code_machine), axisLabel:{fontSize:9} },
+      series: [{ name:'Hours', type:'bar', barMaxWidth:20,
+        data: rev.map(r=>+hrs(r).toFixed(1)),
         itemStyle:{color},
         label:{show:true, position:'right', fontSize:9,
-          formatter:(p:{value:number})=>p.value?p.value.toLocaleString():'' } }],
+          formatter:(p:{dataIndex:number, value:number})=>{
+            const r = rev[p.dataIndex];
+            const n = evs(r);
+            if (!p.value) return '';
+            return `${p.value.toFixed(1)}h` + (n !== undefined ? ` (${n.toLocaleString()})` : '');
+          } } }],
     };
   }
 
@@ -223,12 +258,7 @@
       if (filters.end)      p.set('end', filters.end);
       if (filters.areas.length) p.set('areas', filters.areas.join(','));
       if (filters.shift !== 'all') p.set('shift', filters.shift);
-      if (evtMachine.trim()) p.set('machine', evtMachine.trim());
-      if (evtSymptom.trim()) p.set('symptom', evtSymptom.trim());
-      if (evtCause.trim())   p.set('cause', evtCause.trim());
-      if (evtLot.trim())     p.set('lot_no', evtLot.trim());
-      if (evtDie.trim())     p.set('die_mask', evtDie.trim());
-      if (evtPkg.trim())     p.set('package_type', evtPkg.trim());
+      for (const [k, v] of Object.entries(evtQ)) if (v) p.set(k, v);
       p.set('limit', String(EVT_LIMIT));
       const base = (await import('$app/paths')).base;
       const res = await fetch(`${base}/api/downtime/events?${p.toString()}`);
@@ -297,6 +327,82 @@
   endDate={filters.end}
   onFilter={handleFilter}
 />
+
+<!-- ── Event Detail table ──────────────────────────────────────────────────── -->
+<div class="chart-card" style="margin-bottom:var(--gutter)">
+  <!-- Header -->
+  <div class="evt-header">
+    <div>
+      <span class="evt-title">Event Detail</span>
+      <span class="evt-sub">— All Events</span>
+    </div>
+    <div class="evt-header-right">
+      <span class="evt-badge">M/C DOWN + SETUP</span>
+      <button class="btn-export" onclick={exportEvtCsv} disabled={evtRows.length===0}>↓ Export CSV</button>
+    </div>
+  </div>
+
+  <!-- Job Type chips -->
+  <div class="evt-filter-group">
+    <span class="filter-lbl">JOB TYPE</span>
+    <div class="jt-chips">
+      {#each ALL_JOB_TYPES as jt (jt)}
+        <button
+          class="jt-chip"
+          class:active={evtTypes.includes(jt)}
+          style:--jt-color={JT_COLORS[jt] ?? '#8A8A8A'}
+          onclick={() => toggleEvtType(jt)}
+        >{jt}</button>
+      {/each}
+    </div>
+  </div>
+
+  <!-- Sub-filters row -->
+  <div class="evt-subfilters">
+    <div class="sf-group">
+      <label class="filter-lbl" for="sf-machine">MACHINE</label>
+      <input id="sf-machine" class="input sf-input" type="text" placeholder="e.g. W/B #275R" bind:value={evtMachine} onkeydown={(e)=>e.key==='Enter'&&runSearch()} />
+    </div>
+    <div class="sf-group">
+      <label class="filter-lbl" for="sf-symptom">SYMPTOM</label>
+      <input id="sf-symptom" class="input sf-input" type="text" placeholder="All Symptoms" bind:value={evtSymptom} onkeydown={(e)=>e.key==='Enter'&&runSearch()} />
+    </div>
+    <div class="sf-group">
+      <label class="filter-lbl" for="sf-cause">CAUSE</label>
+      <input id="sf-cause" class="input sf-input" type="text" placeholder="All Causes" bind:value={evtCause} onkeydown={(e)=>e.key==='Enter'&&runSearch()} />
+    </div>
+    <div class="sf-group">
+      <label class="filter-lbl" for="sf-lot">LOT NO.</label>
+      <input id="sf-lot" class="input sf-input" type="text" placeholder="All Lots" bind:value={evtLot} onkeydown={(e)=>e.key==='Enter'&&runSearch()} />
+    </div>
+    <div class="sf-group">
+      <label class="filter-lbl" for="sf-die">DIE MASK</label>
+      <input id="sf-die" class="input sf-input" type="text" placeholder="All Die Masks" bind:value={evtDie} onkeydown={(e)=>e.key==='Enter'&&runSearch()} />
+    </div>
+    <div class="sf-group">
+      <label class="filter-lbl" for="sf-pkg">PACKAGE</label>
+      <input id="sf-pkg" class="input sf-input" type="text" placeholder="All Packages" bind:value={evtPkg} onkeydown={(e)=>e.key==='Enter'&&runSearch()} />
+    </div>
+    <button class="btn btn-solid sf-search" onclick={runSearch} disabled={evtLoading}>
+      {evtLoading ? 'Loading…' : 'Search'}
+    </button>
+  </div>
+
+  <!-- Results -->
+  {#if evtError}
+    <div class="ph err">⚠ {evtError}</div>
+  {:else if evtLoading}
+    <div class="ph">Loading events…</div>
+  {:else if evtRows.length === 0}
+    <div class="ph">No events data. Press Search to load.</div>
+  {:else}
+    {#if evtTruncated}
+      <div class="ph err">⚠ Showing the first {evtRows.length.toLocaleString()} of {evtTotal.toLocaleString()} events. Narrow the date range or filters to see the rest. Export contains only the rows shown.</div>
+    {/if}
+    <div style="font-size:12px;color:var(--color-text-muted);margin-bottom:4px">{evtTotal.toLocaleString()} events{evtTruncated ? ' (truncated)' : ''}</div>
+    <DataTable columns={evtCols} rows={evtRows} rowKey={(_r,i)=>String(i)} compact pageSize={20} />
+  {/if}
+</div>
 
 <!-- Setup Type selector -->
 <div class="setup-type-bar">
@@ -410,82 +516,6 @@
     {#if setup.error}<div class="ph err">⚠ {setup.error}</div>{/if}
     <EChart option={setupMachOpt} height="340px" loading={setup.loading} />
   </div>
-</div>
-
-<!-- ── Event Detail table ──────────────────────────────────────────────────── -->
-<div class="chart-card" style="margin-top:var(--gutter)">
-  <!-- Header -->
-  <div class="evt-header">
-    <div>
-      <span class="evt-title">Event Detail</span>
-      <span class="evt-sub">— All Events</span>
-    </div>
-    <div class="evt-header-right">
-      <span class="evt-badge">M/C DOWN + SETUP</span>
-      <button class="btn-export" onclick={exportEvtCsv} disabled={evtRows.length===0}>↓ Export CSV</button>
-    </div>
-  </div>
-
-  <!-- Job Type chips -->
-  <div class="evt-filter-group">
-    <span class="filter-lbl">JOB TYPE</span>
-    <div class="jt-chips">
-      {#each ALL_JOB_TYPES as jt (jt)}
-        <button
-          class="jt-chip"
-          class:active={evtTypes.includes(jt)}
-          style:--jt-color={JT_COLORS[jt] ?? '#8A8A8A'}
-          onclick={() => toggleEvtType(jt)}
-        >{jt}</button>
-      {/each}
-    </div>
-  </div>
-
-  <!-- Sub-filters row -->
-  <div class="evt-subfilters">
-    <div class="sf-group">
-      <label class="filter-lbl" for="sf-machine">MACHINE</label>
-      <input id="sf-machine" class="input sf-input" type="text" placeholder="e.g. W/B #275R" bind:value={evtMachine} onkeydown={(e)=>e.key==='Enter'&&searchEvents()} />
-    </div>
-    <div class="sf-group">
-      <label class="filter-lbl" for="sf-symptom">SYMPTOM</label>
-      <input id="sf-symptom" class="input sf-input" type="text" placeholder="All Symptoms" bind:value={evtSymptom} onkeydown={(e)=>e.key==='Enter'&&searchEvents()} />
-    </div>
-    <div class="sf-group">
-      <label class="filter-lbl" for="sf-cause">CAUSE</label>
-      <input id="sf-cause" class="input sf-input" type="text" placeholder="All Causes" bind:value={evtCause} onkeydown={(e)=>e.key==='Enter'&&searchEvents()} />
-    </div>
-    <div class="sf-group">
-      <label class="filter-lbl" for="sf-lot">LOT NO.</label>
-      <input id="sf-lot" class="input sf-input" type="text" placeholder="All Lots" bind:value={evtLot} onkeydown={(e)=>e.key==='Enter'&&searchEvents()} />
-    </div>
-    <div class="sf-group">
-      <label class="filter-lbl" for="sf-die">DIE MASK</label>
-      <input id="sf-die" class="input sf-input" type="text" placeholder="All Die Masks" bind:value={evtDie} onkeydown={(e)=>e.key==='Enter'&&searchEvents()} />
-    </div>
-    <div class="sf-group">
-      <label class="filter-lbl" for="sf-pkg">PACKAGE</label>
-      <input id="sf-pkg" class="input sf-input" type="text" placeholder="All Packages" bind:value={evtPkg} onkeydown={(e)=>e.key==='Enter'&&searchEvents()} />
-    </div>
-    <button class="btn btn-solid sf-search" onclick={searchEvents} disabled={evtLoading}>
-      {evtLoading ? 'Loading…' : 'Search'}
-    </button>
-  </div>
-
-  <!-- Results -->
-  {#if evtError}
-    <div class="ph err">⚠ {evtError}</div>
-  {:else if evtLoading}
-    <div class="ph">Loading events…</div>
-  {:else if evtRows.length === 0}
-    <div class="ph">No events data. Press Search to load.</div>
-  {:else}
-    {#if evtTruncated}
-      <div class="ph err">⚠ Showing the first {evtRows.length.toLocaleString()} of {evtTotal.toLocaleString()} events. Narrow the date range or filters to see the rest. Export contains only the rows shown.</div>
-    {/if}
-    <div style="font-size:12px;color:var(--color-text-muted);margin-bottom:4px">{evtTotal.toLocaleString()} events{evtTruncated ? ' (truncated)' : ''}</div>
-    <DataTable columns={evtCols} rows={evtRows} rowKey={(_r,i)=>String(i)} compact pageSize={20} />
-  {/if}
 </div>
 
 <style>
