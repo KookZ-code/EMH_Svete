@@ -196,16 +196,24 @@
   let evtMachine  = $state('');
   let evtSymptom  = $state('');
   let evtCause    = $state('');
-  let evtTech     = $state('');
+  let evtLot      = $state('');
+  let evtDie      = $state('');
+  let evtPkg      = $state('');
   let evtRows     = $state<EventRow[]>([]);
+  let evtTotal    = $state(0);        // real match count from the API (may exceed rows loaded)
+  let evtTruncated = $state(false);   // true when the API capped the rows at EVT_LIMIT
   let evtLoading  = $state(false);
   let evtError    = $state<string|null>(null);
+
+  const EVT_LIMIT = 2000; // API hard max
 
   function toggleEvtType(jt: string) {
     if (evtTypes.includes(jt)) evtTypes = evtTypes.filter(x => x !== jt);
     else evtTypes = [...evtTypes, jt];
   }
 
+  // Search uses the filters as they are at click time. Export writes evtRows from this search,
+  // so the CSV always matches the table on screen.
   async function searchEvents() {
     evtLoading = true; evtError = null;
     try {
@@ -218,12 +226,19 @@
       if (evtMachine.trim()) p.set('machine', evtMachine.trim());
       if (evtSymptom.trim()) p.set('symptom', evtSymptom.trim());
       if (evtCause.trim())   p.set('cause', evtCause.trim());
-      if (evtTech.trim())    p.set('tech', evtTech.trim());
+      if (evtLot.trim())     p.set('lot_no', evtLot.trim());
+      if (evtDie.trim())     p.set('die_mask', evtDie.trim());
+      if (evtPkg.trim())     p.set('package_type', evtPkg.trim());
+      p.set('limit', String(EVT_LIMIT));
       const base = (await import('$app/paths')).base;
       const res = await fetch(`${base}/api/downtime/events?${p.toString()}`);
       const json = await res.json();
-      if (json.error) { evtError = json.error.message; evtRows = []; }
-      else evtRows = json.data?.events ?? [];
+      if (json.error) { evtError = json.error.message; evtRows = []; evtTotal = 0; evtTruncated = false; }
+      else {
+        evtRows      = json.data?.events ?? [];
+        evtTotal     = json.data?.total ?? evtRows.length;
+        evtTruncated = !!json.data?.truncated;
+      }
     } catch (e) {
       evtError = e instanceof Error ? e.message : 'Error';
     }
@@ -441,8 +456,16 @@
       <input id="sf-cause" class="input sf-input" type="text" placeholder="All Causes" bind:value={evtCause} onkeydown={(e)=>e.key==='Enter'&&searchEvents()} />
     </div>
     <div class="sf-group">
-      <label class="filter-lbl" for="sf-tech">TECH</label>
-      <input id="sf-tech" class="input sf-input" type="text" placeholder="All Techs" bind:value={evtTech} onkeydown={(e)=>e.key==='Enter'&&searchEvents()} />
+      <label class="filter-lbl" for="sf-lot">LOT NO.</label>
+      <input id="sf-lot" class="input sf-input" type="text" placeholder="All Lots" bind:value={evtLot} onkeydown={(e)=>e.key==='Enter'&&searchEvents()} />
+    </div>
+    <div class="sf-group">
+      <label class="filter-lbl" for="sf-die">DIE MASK</label>
+      <input id="sf-die" class="input sf-input" type="text" placeholder="All Die Masks" bind:value={evtDie} onkeydown={(e)=>e.key==='Enter'&&searchEvents()} />
+    </div>
+    <div class="sf-group">
+      <label class="filter-lbl" for="sf-pkg">PACKAGE</label>
+      <input id="sf-pkg" class="input sf-input" type="text" placeholder="All Packages" bind:value={evtPkg} onkeydown={(e)=>e.key==='Enter'&&searchEvents()} />
     </div>
     <button class="btn btn-solid sf-search" onclick={searchEvents} disabled={evtLoading}>
       {evtLoading ? 'Loading…' : 'Search'}
@@ -457,7 +480,10 @@
   {:else if evtRows.length === 0}
     <div class="ph">No events data. Press Search to load.</div>
   {:else}
-    <div style="font-size:12px;color:var(--color-text-muted);margin-bottom:4px">{evtRows.length} events</div>
+    {#if evtTruncated}
+      <div class="ph err">⚠ Showing the first {evtRows.length.toLocaleString()} of {evtTotal.toLocaleString()} events. Narrow the date range or filters to see the rest. Export contains only the rows shown.</div>
+    {/if}
+    <div style="font-size:12px;color:var(--color-text-muted);margin-bottom:4px">{evtTotal.toLocaleString()} events{evtTruncated ? ' (truncated)' : ''}</div>
     <DataTable columns={evtCols} rows={evtRows} rowKey={(_r,i)=>String(i)} compact pageSize={20} />
   {/if}
 </div>
