@@ -113,19 +113,19 @@
           });
           return `<b>${day}</b><br>${lines.join('<br>')}`;
         } },
-      legend: { data:['Day','Night'], top:0, textStyle:{fontSize:10} },
+      legend: { data:['Night','Day'], top:0, textStyle:{fontSize:10} },
       grid:  { top:30, left:46, right:10, bottom:55 },
       xAxis: { type:'category', data:days, axisLabel:{rotate:35,fontSize:9,formatter:(v:string)=>v.slice(5)} },
       yAxis: { type:'value', name:'h', nameTextStyle:{fontSize:9}, axisLabel:{fontSize:9} },
       series: [
-        { name:'Day',   type:'bar', barMaxWidth:20, cursor:'pointer',
-          itemStyle:{color, opacity:dayOpa},
-          emphasis:{itemStyle:{opacity:1}},
-          data: days.map(d=>{ const r=df.find(x=>x.day===d&&x.shift_name==='Day');   return r?+(r.repair_hrs+r.wait_hrs).toFixed(1):0; }) },
         { name:'Night', type:'bar', barMaxWidth:20, cursor:'pointer',
           itemStyle:{color:'#702076', opacity:nightOpa},
           emphasis:{itemStyle:{opacity:1}},
           data: days.map(d=>{ const r=df.find(x=>x.day===d&&x.shift_name==='Night'); return r?+(r.repair_hrs+r.wait_hrs).toFixed(1):0; }) },
+        { name:'Day',   type:'bar', barMaxWidth:20, cursor:'pointer',
+          itemStyle:{color, opacity:dayOpa},
+          emphasis:{itemStyle:{opacity:1}},
+          data: days.map(d=>{ const r=df.find(x=>x.day===d&&x.shift_name==='Day');   return r?+(r.repair_hrs+r.wait_hrs).toFixed(1):0; }) },
       ],
     };
   }
