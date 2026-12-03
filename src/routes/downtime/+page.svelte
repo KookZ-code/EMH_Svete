@@ -226,7 +226,7 @@
   };
 
   interface ParamChange { bond:string; param:string; before:string|null; after:string|null; }
-  interface EventRow { event_time:string; machine_id:string; area:string; job_type:string; symptom:string; cause:string; tech:string; wait_min:number; repair_min:number; die_mask:string; lot_no:string; package_type:string; action:string; param_changes:ParamChange[]; }
+  interface EventRow { event_time:string; machine_id:string; area:string; job_type:string; symptom:string; cause:string; tech:string; wait_min:number; repair_min:number; die_mask:string; lot_no:string; package_type:string; action:string; param_changes:ParamChange[]; tpwc:{tp:string|null; wc:string|null; dap:string|null}|null; }
 
   // 'Bond Force (2nd): 120 → 130' per changed parameter. Used by the tooltip and the CSV.
   const changeLabel = (c: ParamChange) => `${c.param} (${c.bond}): ${c.before ?? '—'} → ${c.after ?? '—'}`;
@@ -282,9 +282,9 @@
   }
 
   function exportEvtCsv() {
-    const hdrs = ['Date/Time','Machine','Area','Job Type','Symptom','Cause','Tech','Wait (min)','Repair (min)','Package','Lot No.','Die Mask','Action','Parameter changes'];
+    const hdrs = ['Date/Time','Machine','Area','Job Type','Symptom','Cause','Tech','Wait (min)','Repair (min)','Package','Lot No.','Die Mask','Action','Parameter changes','TP No','WC','Dap Size'];
     const esc = (v:unknown) => { const s=String(v??''); return s.includes(',')? `"${s.replace(/"/g,'""')}"`:s; };
-    const rows = evtRows.map(r=>[r.event_time.replace('T',' ').slice(0,16),r.machine_id,r.area,r.job_type,r.symptom,r.cause,r.tech,r.wait_min,r.repair_min,r.package_type??'',r.lot_no??'',r.die_mask??'',r.action??'',changesCsv(r.param_changes)].map(esc).join(','));
+    const rows = evtRows.map(r=>[r.event_time.replace('T',' ').slice(0,16),r.machine_id,r.area,r.job_type,r.symptom,r.cause,r.tech,r.wait_min,r.repair_min,r.package_type??'',r.lot_no??'',r.die_mask??'',r.action??'',changesCsv(r.param_changes),r.tpwc?.tp??'',r.tpwc?.wc??'',r.tpwc?.dap??''].map(esc).join(','));
     const stamp = new Date().toISOString().slice(0,16).replace('T','_').replace(':','');
     const blob = new Blob(['﻿'+[hdrs.join(','),...rows].join('\r\n')],{type:'text/csv;charset=utf-8;'});
     const url = URL.createObjectURL(blob); const a=document.createElement('a'); a.href=url; a.download=`events_${stamp}.csv`; a.click(); URL.revokeObjectURL(url);
@@ -305,10 +305,15 @@
         const act = String(v ?? '');
         const cs = row.param_changes ?? [];
         const isAdj = /adjust/i.test(act) && cs.length > 0;
-        // Adjust events with changed parameters: tooltip lists each change, before → after.
-        const tip = isAdj ? [act, ...cs.map(changeLabel)].join('\n') : act;
-        const style = isAdj ? 'color:var(--color-primary);font-weight:600;cursor:help' : '';
-        return `<span title="${escHtmlAttr(tip)}" style="display:block;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${style}">${escHtmlAttr(act || '—')}${isAdj ? ' ⓘ' : ''}</span>`;
+        const tw = row.tpwc;
+        const hasTw = !!tw && /Change TP\/WC/i.test(act);
+        // Tooltip: changed bond parameters for adjust events; TP / WC / Dap size for Change TP/WC events.
+        const lines = [act];
+        if (isAdj) lines.push(...cs.map(changeLabel));
+        if (hasTw) lines.push(`TP No.: ${tw.tp ?? '—'} · WC No.: ${tw.wc ?? '—'} · Dap Size: ${tw.dap ?? '—'}`);
+        const marked = isAdj || hasTw;
+        const style = marked ? 'color:var(--color-primary);font-weight:600;cursor:help' : '';
+        return `<span title="${escHtmlAttr(lines.join('\n'))}" style="display:block;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${style}">${escHtmlAttr(act || '—')}${marked ? ' ⓘ' : ''}</span>`;
       } },
     { key:'tech',       label:'Tech',      width:'80px',  sortable:true },
     { key:'wait_min',   label:'Wait',      width:'62px',  align:'right' as const, sortable:true,
