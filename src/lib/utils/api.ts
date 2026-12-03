@@ -172,7 +172,7 @@ export const downtimeApi = {
   detail: (p: FilterParams & {
     job_types?: JobType[]; limit?: number; drill_day?: string;
     machine?: string; symptom?: string; cause?: string;
-    lot_no?: string; die_mask?: string; package_type?: string;
+    lot_no?: string; die_mask?: string; package_type?: string; reason_col?: 'cause' | 'des_job';
   }) =>
     apiFetch<DowntimeDetailPayload>(`${base}/api/downtime/detail${qs(p as Record<string, string | string[] | number | undefined>)}`),
 

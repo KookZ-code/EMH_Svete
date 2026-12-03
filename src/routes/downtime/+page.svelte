@@ -56,7 +56,8 @@
   }
   function runSearch() { snapshotTextFilters(); loadAll(); searchEvents(); }
 
-  async function fetchSection(types: JobType[]): Promise<SectionData> {
+  // reasonCol: 'des_job' = Symptom, 'cause' = Cause (the backend maps this to the Pareto and machine breakdown)
+  async function fetchSection(types: JobType[], reasonCol: 'cause' | 'des_job' = 'cause', machine?: string): Promise<SectionData> {
     const activeShift = drilldown?.shift ?? (filters.shift !== 'all' ? filters.shift : undefined);
     const text = Object.fromEntries(Object.entries(evtQ).filter(([, v]) => v)) as Partial<typeof evtQ>;
     const res = await downtimeApi.detail({
@@ -65,7 +66,9 @@
       shift: activeShift,
       areas: filters.areas.length > 0 ? filters.areas : undefined,
       drill_day: drilldown?.day,
+      reason_col: reasonCol,
       ...text,
+      ...(machine ? { machine } : {}),
     });
     if (res.error) return { ...empty(), loading:false, error:res.error.message };
     const d = res.data as { reason?:ReasonRow[]; machines_by_reason?:MachRow[]; daily_shift?:ShiftRow[]; kpi?:KpiData };
@@ -75,7 +78,7 @@
   async function loadAll() {
     down = empty(); setup = empty();
     const [d, s] = await Promise.all([
-      fetchSection(DOWN_TYPES),
+      fetchSection(DOWN_TYPES, 'des_job'),
       fetchSection(activeSetup.types),
     ]);
     down = d; setup = s;
@@ -93,6 +96,16 @@
   function changeSetupType(v: string) {
     setupType = v;
     reloadSetup();
+  }
+
+  // Click a machine bar: break that machine's downtime down by symptom, using the same filters.
+  let machineDrill = $state<{ section: 'down' | 'setup'; machine: string; rows: ReasonRow[]; loading: boolean; error: string | null } | null>(null);
+  async function openMachine(section: 'down' | 'setup', machine: string) {
+    if (machineDrill?.section === section && machineDrill.machine === machine) { machineDrill = null; return; }
+    machineDrill = { section, machine, rows: [], loading: true, error: null };
+    const sec = await fetchSection(section === 'down' ? DOWN_TYPES : activeSetup.types, 'des_job', machine);
+    if (machineDrill?.machine !== machine || machineDrill?.section !== section) return; // a later click replaced this one
+    machineDrill = { section, machine, rows: sec.reasons, loading: false, error: sec.error };
   }
 
   // ── Chart builders ────────────────────────────────────────────────────────
@@ -514,7 +527,7 @@
 <!-- ── Row 3: Pareto ─────────────────────────────────────────────────────── -->
 <div class="grid-2" style="margin-bottom:var(--gutter)">
   <div class="chart-card">
-    <div class="chart-title"><span class="sec-dot" style="background:{DOWN_COLOR}"></span>M/C DOWN — Top {down.reasons.length} Reasons (Pareto)</div>
+    <div class="chart-title"><span class="sec-dot" style="background:{DOWN_COLOR}"></span>M/C DOWN — Top {down.reasons.length} Symptoms (Pareto)</div>
     {#if down.error}<div class="ph err">⚠ {down.error}</div>{/if}
     <EChart option={downParetoOpt}  height="290px" loading={down.loading} />
   </div>
@@ -530,14 +543,40 @@
   <div class="chart-card">
     <div class="chart-title"><span class="sec-dot" style="background:{DOWN_COLOR}"></span>M/C DOWN — Top Machines by Events</div>
     {#if down.error}<div class="ph err">⚠ {down.error}</div>{/if}
-    <EChart option={downMachOpt}  height="340px" loading={down.loading} />
+    <EChart option={downMachOpt}  height="340px" loading={down.loading} onclick={(p) => openMachine('down', p.name)} />
   </div>
   <div class="chart-card">
     <div class="chart-title"><span class="sec-dot" style="background:{SETUP_COLOR}"></span>{activeSetup.label} — Top Machines by Events</div>
     {#if setup.error}<div class="ph err">⚠ {setup.error}</div>{/if}
-    <EChart option={setupMachOpt} height="340px" loading={setup.loading} />
+    <EChart option={setupMachOpt} height="340px" loading={setup.loading} onclick={(p) => openMachine('setup', p.name)} />
   </div>
 </div>
+
+{#if machineDrill}
+<div class="chart-card" style="margin-top:var(--gutter)">
+  <div class="chart-title">
+    <span class="sec-dot" style="background:{machineDrill.section === 'down' ? DOWN_COLOR : SETUP_COLOR}"></span>
+    {machineDrill.section === 'down' ? 'M/C DOWN' : activeSetup.label} — Symptom breakdown · {machineDrill.machine}
+    <button class="shift-active-pill" onclick={() => (machineDrill = null)}>&times; close</button>
+  </div>
+  {#if machineDrill.loading}
+    <div class="ph">Loading…</div>
+  {:else if machineDrill.error}
+    <div class="ph err">⚠ {machineDrill.error}</div>
+  {:else if machineDrill.rows.length === 0}
+    <div class="ph">No symptom data for this machine in the selected range.</div>
+  {:else}
+    <table class="sym-tbl">
+      <thead><tr><th>Symptom</th><th class="num">Events</th><th class="num">Hours</th><th class="num">MTTR</th></tr></thead>
+      <tbody>
+        {#each machineDrill.rows as r (r.reason)}
+          <tr><td>{r.reason}</td><td class="num">{r.count.toLocaleString()}</td><td class="num">{fmtH(r.hours)}</td><td class="num">{fmtMin(r.avg_repair_min)}</td></tr>
+        {/each}
+      </tbody>
+    </table>
+  {/if}
+</div>
+{/if}
 
 <style>
   /* Event Detail */
@@ -660,4 +699,7 @@
   /* Placeholders */
   .ph { padding: 32px; color: var(--color-text-muted); font-size: 13px; text-align: center; }
   .ph.err { background:#FFF0F0; border-radius:var(--r-sm); color:var(--status-down); font-weight:600; padding:12px 16px; }
+  .sym-tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .sym-tbl th, .sym-tbl td { padding: 6px 8px; border-bottom: 1px solid var(--color-border); text-align: left; }
+  .sym-tbl .num { text-align: right; font-variant-numeric: tabular-nums; }
 </style>
