@@ -4,9 +4,11 @@
   import SevenDayTrend from '$lib/components/SevenDayTrend.svelte';
   import JobTrend from '$lib/components/JobTrend.svelte';
   import TechnicianPerformance from '$lib/components/TechnicianPerformance.svelte';
+  import { WB_GOALS, goalDelta } from '$lib/config/wb_goals';
+  import { exportReportPptx, buildTrendRows, buildJobRows, buildJobKpi, buildWaitTechCharts, trimTrendToShift, type WbTrendPayload, type PptxReportData } from '$lib/utils/exportPptx';
 
   // ── Types ─────────────────────────────────────────────────────────────────
-  interface EventItem  { job_type:string; t_start:string; t_end:string; des_job:string; dur_min:number; tech:string; }
+  interface EventItem  { job_type:string; t_start:string; t_end:string; des_job:string; dur_min:number; tech:string; wait_min?:number; }
   interface MachineRow {
     machine_id:string; package:string;
     wait_down_min:number; down_min:number; wait_setup_min:number; setup_min:number;
@@ -66,6 +68,9 @@
   let techList     = $state<TechStats[]>([]);
   let pkgLabel     = $state('');
   let timeRange    = $state('');
+  // 7-day payloads, captured from the trend components so the PPTX export does not refetch them.
+  let trendPayload = $state<WbTrendPayload | null>(null);
+  let jobDetails   = $state<WbTrendPayload['shift_details'] | null>(null);
   let loading      = $state(false);
   let error        = $state<string|null>(null);
   let chip         = $state('ALL');
@@ -208,55 +213,28 @@
       const startHour = timeRange.match(/^(\d{1,2}):/)?.[1];
       const actualShift = startHour && parseInt(startHour) >= 12 ? 'Night' : selShift;
 
-      const base7 = Array.from({ length: 7 }, (_, i) => {
-        const dt = new Date(selDate); dt.setDate(dt.getDate() - (i + 1));
-        return dt.toISOString().slice(0, 10);
-      });
-      const hist = await Promise.all(
-        base7.map(dt => fetch(`${base}/api/wb/report?date=${dt}&shift=${actualShift}&packages=${pkgsEnc}`)
-          .then(r => r.json()).catch(() => null))
-      );
-
-      const DOWN_T  = new Set(['M/C DOWN','ENGINEERING DOWN','FACILITY DOWN']);
-      const SETUP_T = new Set(['SETUP','CONVERT','CLEAN MOLD','CHANGE CAP']);
-      const WAIT_T  = new Set(['WAIT']);
-      const valid = hist.filter(h => h?.data?.kpi?.total > 0);
-      if (valid.length > 0) {
-        const kpis = valid.map(h => h.data.kpi as WbKpi);
-        const avg = <T extends keyof WbKpi>(k: T) =>
-          Math.round(kpis.reduce((s, v) => s + (v[k] as number), 0) / kpis.length * 10) / 10;
-        const downEvts  = valid.map(h => (h.data.machines as MachineRow[]).reduce((s, m) =>
-          s + m.events.filter(e => DOWN_T.has((e.job_type||'').toUpperCase())).length, 0));
-        const setupEvts = valid.map(h => (h.data.machines as MachineRow[]).reduce((s, m) =>
-          s + m.events.filter(e => SETUP_T.has((e.job_type||'').toUpperCase())).length, 0));
-        const avgArr = (arr: number[]) => Math.round(arr.reduce((s, v) => s + v, 0) / arr.length);
-        const totalReqJobs = valid.map(h => h.data.tech_summary?.open_jobs ?? 0);
-        const waitDurations = valid.map(h => {
-          const ms = h.data.machines as MachineRow[];
-          const waitEvts = ms.flatMap(m => m.events.filter(e => WAIT_T.has((e.job_type||'').toUpperCase())));
-          return { avg: waitEvts.length > 0 ? Math.round(waitEvts.reduce((s, e) => s + (e.dur_min||0), 0) / waitEvts.length * 10) / 10 : 0,
-                   max: waitEvts.length > 0 ? Math.round(Math.max(...waitEvts.map(e => e.dur_min||0)) * 10) / 10 : 0 };
-        });
-        const idlePcts = valid.map(h => {
-          const ms = h.data.machines as MachineRow[];
-          const fleetMin = ms.length * 720 || 1;
-          const idleMin  = ms.reduce((s, m) =>
-            s + m.events.filter(e =>
-              (e.job_type||'').toUpperCase() === 'SETUP BY OPERATOR' &&
-              /^(idle|wait\s)/i.test(e.des_job||'')
-            ).reduce((sm, e) => sm + (e.dur_min||0), 0), 0);
-          return Math.round(idleMin / fleetMin * 100 * 10) / 10;
-        });
+      // Baseline for the "vs avg" deltas comes from the same 7-day report-7day data the trend chart
+      // averages. Only shifts matching this page's shift are used, and days with no technician data
+      // are dropped, so the deltas compare against the numbers the chart shows.
+      type Trend7Data = { shifts: string[]; metrics: Record<string, number[]>; shift_details: Record<string, number | string>[] };
+      const trendRes: { data?: Trend7Data } | null = await fetch(`${base}/api/v1/wb/report-7day?date=${selDate}&packages=${pkgsEnc}`)
+        .then(r => r.json()).catch(() => null);
+      const t7 = trendRes?.data;
+      const prior = t7
+        ? t7.shifts.map((s, i) => i).filter(i => t7.shifts[i] === actualShift && Number(t7.shift_details[i]?.tech_count ?? 0) > 0)
+        : [];
+      if (t7 && prior.length > 0) {
+        const mean = (xs: number[]) => Math.round(xs.reduce((s, v) => s + v, 0) / xs.length * 10) / 10;
+        const avgM = (key: string) => mean(prior.map(i => Number(t7.metrics[key]?.[i] ?? 0)));
+        const avgD = (key: string) => mean(prior.map(i => Number(t7.shift_details[i]?.[key] ?? 0)));
         kpi7d = {
-          days: valid.length,
-          avg_util: avg('avg_util'), down_pct: avg('down_pct'), wait_pct: avg('wait_pct'),
-          setup_conv_pct: avg('setup_conv_pct'), sbo_pct: avg('sbo_pct'),
-          n_down: avg('n_down'), n_tech: avg('n_tech'), n_low: avg('n_low'), n_full: avg('n_full'),
-          down_events: avgArr(downEvts), setup_events: avgArr(setupEvts),
-          total_request_jobs: avgArr(totalReqJobs),
-          avg_waiting_time: avgArr(waitDurations.map(w => w.avg)),
-          max_waiting_time: Math.max(...waitDurations.map(w => w.max)),
-          idle_pct: Math.round(idlePcts.reduce((s,v)=>s+v,0)/idlePcts.length*10)/10,
+          days: prior.length,
+          avg_util: avgM('avg_util'), down_pct: avgM('down_pct'), wait_pct: avgM('wait_pct'),
+          setup_conv_pct: avgM('setup_conv_pct'), idle_pct: avgM('idle_pct'),
+          n_tech: avgD('tech_count'), total_request_jobs: avgD('total_request_jobs'),
+          down_events: avgD('down_jobs'), setup_events: avgD('setup_jobs'),
+          avg_waiting_time: avgD('avg_waiting_time'),
+          max_waiting_time: Math.max(...prior.map(i => Number(t7.shift_details[i]?.max_waiting_time ?? 0))),
         };
       }
     } catch (e) { error = e instanceof Error ? e.message : 'Error'; }
@@ -450,6 +428,102 @@
     URL.revokeObjectURL(url);
   }
 
+  // ── Export PPTX (single slide for presenting) ────────────────────────────
+  // Builds the slide data from values already on this page; no new API calls.
+  // Needs the 7-day payloads from the trend components, so it stays disabled until both have loaded.
+  const canExportPptx = $derived(machines.length > 0 && trendPayload !== null && jobDetails !== null);
+
+  // Maps the shared goal result to the chip shape the slide draws (null = no data, so no chip).
+  function pptxChip(g: ReturnType<typeof goalDelta>) {
+    return g ? { text: g.text, ok: g.ok } : null;
+  }
+
+  // Event count against the 7-day average, as "(+63 ev)". More events than average is bad (red), fewer is good.
+  // Built from the page's own delta() so the numbers match the "(+63 ev)" badge on the web card exactly.
+  // Null when there is no 7-day average, and when the counts are equal (the web card says "→ same").
+  function evDeltaChip(current: number, avg: number | undefined) {
+    const d = deltaN(current, avg, false);
+    if (!d || d.txt === '→ same') return null;
+    return { text: `(${d.txt} ev)`, ok: d.good };
+  }
+
+  // One goal card for the slide: an average, its goal and the pass/fail chip. "—" when the shift had no events.
+  function goalCard(label: string, actual: number, goal: number) {
+    return { label, value: actual ? fmtMtx(actual) : '—', goalText: `goal ≤ ${goal}m`, chip: pptxChip(goalDelta(actual, goal)) };
+  }
+
+  async function exportPptx() {
+    if (!canExportPptx || !trendPayload || !jobDetails) return;
+    const n = machines.length;
+    const shiftWord = selShift === 'Night' ? 'Night Shift' : 'Day Shift';
+    // The report's real shift comes from its time range (a start hour of 12 or later means Night), the same rule
+    // loadReport uses. The 7-day data may already contain a newer, unfinished shift, so end the slide at this one.
+    const startHour = timeRange.match(/^(\d{1,2}):/)?.[1];
+    const reportShift = startHour && parseInt(startHour) >= 12 ? 'Night' : selShift;
+    const trend7 = trimTrendToShift(trendPayload, selDate, reportShift);
+    const jobRows = buildJobRows(trend7);
+    const data: PptxReportData = {
+      reportTitle: 'Wire Bond — Daily Utilization & Downtime',
+      shiftLabel: shiftWord,
+      subtitle: `${fmtDate(selDate)} · ${timeRange || '—'}`,
+      packageLine: `Package: ${pkgLabel || '—'} · ${n} machines`,
+      kpi: { total: kpi?.total ?? n, n_down: kpi?.n_down ?? 0, avg_util: kpi?.avg_util ?? 0, n_low: kpi?.n_low ?? 0, n_tech: kpi?.n_tech ?? 0 },
+      // Delta is computed from raw numbers; kd.*.txt is display text ("→ same" when equal), not a number.
+      kpiDelta: {
+        avg_util: kpi && kpi7d?.avg_util != null ? Math.round((kpi.avg_util - kpi7d.avg_util) * 10) / 10 : undefined,
+        n_down: kpi && kpi7d?.n_down != null ? kpi.n_down - kpi7d.n_down : undefined,
+        n_low: kpi && kpi7d?.n_low != null ? kpi.n_low - kpi7d.n_low : undefined,
+      },
+      loss: [
+        { label: 'Down Time', pct: kpi?.down_pct ?? 0, color: '#CC0000',
+          lines: [{ text: `${lossStats.down.events} ev`, delta: evDeltaChip(lossStats.down.events, kpi7d?.down_events), tail: ` · MTTR ${fmtMtx(lossStats.down.mttr)}` }],
+          total: `Total ${fmtMtx(lossStats.down.totalMin)}` },
+        { label: 'Wait', pct: kpi?.wait_pct ?? 0, color: '#FD7F20', goalText: `goal ≤ ${WB_GOALS.waitMin}m`,
+          lines: [
+            { text: `Down MTTW ${fmtMtx(lossStats.wait.mttwDown)}`, chip: pptxChip(goalDelta(lossStats.wait.mttwDown, WB_GOALS.waitMin)) },
+            { text: `Setup MTTW ${fmtMtx(lossStats.wait.mttwSetup)}`, chip: pptxChip(goalDelta(lossStats.wait.mttwSetup, WB_GOALS.waitMin)) },
+          ], total: `Total ${fmtMtx(lossStats.wait.totalMin)}` },
+        { label: 'Setup + Conv', pct: kpi?.setup_conv_pct ?? 0, color: '#1D9CE4', goalText: `goal ≤ ${WB_GOALS.setupMin}m`,
+          lines: [
+            { text: `MTTR ${fmtMtx(lossStats.setup.mttr)}`, chip: pptxChip(goalDelta(lossStats.setup.mttr, WB_GOALS.setupMin)) },
+            { text: `${lossStats.setup.events} ev`, delta: evDeltaChip(lossStats.setup.events, kpi7d?.setup_events) },
+          ], total: `Total ${fmtMtx(lossStats.setup.totalMin)}` },
+        { label: 'SBO', pct: Math.max(0, Math.round(((kpi?.sbo_pct ?? 0) - lossStats.idle.pct) * 10) / 10), color: '#009688', lines: [{ text: `${lossStats.sbo.events} ev · MTTR ${fmtMtx(lossStats.sbo.mttr)}` }], total: `Total ${fmtMtx(lossStats.sbo.totalMin)}` },
+        // Idle: top 3 criteria by duration, each as "name ... count ev  average per event" like the web card.
+        { label: 'Idle', pct: lossStats.idle.pct, color: '#8B5CF6',
+          lines: lossStats.idle.top3.length
+            ? lossStats.idle.top3.map(t => ({ text: t.criteria.length > 14 ? `${t.criteria.slice(0, 13)}…` : t.criteria, right: `${t.count}ev  ${fmtMtx(Math.round(t.min / t.count))}` }))
+            : [{ text: `${lossStats.idle.events} ev` }],
+          total: `Total ${fmtMtx(lossStats.idle.totalMin)}` },
+      ],
+      // Same three averages as the Wait / Setup+Conv cards, shown larger above the trend chart.
+      goals: [
+        goalCard('Wait · M/C Down', lossStats.wait.mttwDown, WB_GOALS.waitMin),
+        goalCard('Wait · Setup', lossStats.wait.mttwSetup, WB_GOALS.waitMin),
+        goalCard('Setup + Conv MTTR', lossStats.setup.mttr, WB_GOALS.setupMin),
+      ],
+      trend: buildTrendRows(trend7),
+      jobs: jobRows,
+      jobKpi: buildJobKpi(jobRows),
+      // Top 3 machines by M/C DOWN time (the same list as the web card's tooltip), with package and main cause.
+      top3Down: top3DownSymptoms(),
+      // Goal lines come from the same config as the goal chips, so the slide and the web page agree.
+      trendGoals: { waitPct: WB_GOALS.waitPct, closeRatePct: WB_GOALS.closeRatePct },
+      // Page 2: wait-tech buckets from the events already on this page (no extra API call).
+      waitTech: buildWaitTechCharts(machines, selDate, reportShift === 'Night'),
+      heatHours: heatmap?.shiftHours ?? [],
+      heatRows: (heatmap?.rows ?? []).filter(r => r.key !== 'sbo').map(r => ({
+        label: r.label,
+        rgb: r.baseRgb,
+        ev: r.hours.map(h => h.ev),
+        state: r.state,
+        total: hmTotal(r),
+      })),
+      generatedAt: new Date().toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' }),
+    };
+    await exportReportPptx(data, `wb_report_${selDate}_${selShift}.pptx`);
+  }
+
   // ── Top 3 helpers ─────────────────────────────────────────────────────────
   // Top 3 machines + main criteria (dominant des_job by dur_min for matching events)
   function top3Machines(valFn: (r: MachineRow)=>number, evtTypes: string[]) {
@@ -465,11 +539,44 @@
           if (k) cmap.set(k, (cmap.get(k) ?? 0) + e.dur_min);
         }
         const criteria = [...cmap.entries()].sort((a,b) => b[1]-a[1])[0]?.[0] ?? '';
-        return { id: r.machine_id, val, criteria };
+        return { id: r.machine_id, val, criteria, pkg: r.package || '' };
       })
       .filter(x => x.val > 0)
       .sort((a, b) => b.val - a.val)
       .slice(0, 3);
+  }
+
+  // Top 3 M/C DOWN symptoms (des_job) by total down minutes across all machines in the shift.
+  // Used by the PPTX panel; the web card keeps the per-machine view.
+  // Each symptom also reports its top package: the package whose machines spent the most down time on it.
+  function top3DownSymptoms() {
+    // Per package: how many events and how many minutes. The top package is chosen by minutes;
+    // pkgPct is that package's share of the symptom's EVENTS (the number the presenter asked about).
+    type PkgAgg = { min: number; events: number };
+    const cmap = new Map<string, { min: number; count: number; pkgs: Map<string, PkgAgg> }>();
+    for (const r of machines) {
+      for (const e of r.events) {
+        if ((e.job_type || '').toUpperCase() !== 'M/C DOWN') continue;
+        const k = e.des_job?.trim() || 'M/C DOWN';
+        const prev = cmap.get(k) ?? { min: 0, count: 0, pkgs: new Map<string, PkgAgg>() };
+        const pkg = r.package || 'Unknown';
+        const pa = prev.pkgs.get(pkg) ?? { min: 0, events: 0 };
+        prev.pkgs.set(pkg, { min: pa.min + e.dur_min, events: pa.events + 1 });
+        cmap.set(k, { min: prev.min + e.dur_min, count: prev.count + 1, pkgs: prev.pkgs });
+      }
+    }
+    return [...cmap.entries()]
+      .sort((a, b) => b[1].min - a[1].min)
+      .slice(0, 3)
+      .map(([symptom, { min, count, pkgs }]) => {
+        const [topPkg, topAgg] = [...pkgs.entries()].sort((a, b) => b[1].min - a[1].min)[0] ?? ['', { min: 0, events: 0 }];
+        const known = topPkg !== 'Unknown';
+        return {
+          symptom, minutes: min, count,
+          pkg: known ? topPkg : '',
+          pkgPct: known && count > 0 ? Math.round((topAgg.events / count) * 100) : null,
+        };
+      });
   }
 
   // Top 3 CRITERIA across all machines (for SBO) — returns hours + event count
@@ -794,6 +901,12 @@
 
 <svelte:head><title>WB Report — EMH Dashboard</title></svelte:head>
 
+{#snippet goalChip(g: ReturnType<typeof goalDelta>)}
+  {#if g}
+    <span class="goal-chip" class:goal-ok={g.ok} class:goal-bad={!g.ok} title={g.ok ? 'Within goal' : 'Over goal'}><i></i>{g.text}</span>
+  {/if}
+{/snippet}
+
 <!-- ── Header ────────────────────────────────────────────────────────────── -->
 <div class="wb-header">
   <div>
@@ -801,6 +914,7 @@
     <p>{selShift} Shift &nbsp;·&nbsp; {selDate ? fmtDate(selDate) : '—'} &nbsp;·&nbsp; {timeRange || '—'} &nbsp;·&nbsp; {pkgLabel || 'No package selected'} &nbsp;·&nbsp; {kpi?.total ?? 0} machines</p>
   </div>
   <div class="hdr-actions">
+    <button class="btn-export" onclick={exportPptx} disabled={!canExportPptx}>↓ PPTX</button>
     <button class="btn-export" onclick={exportHtml} disabled={machines.length===0}>↓ HTML Report</button>
   </div>
 </div>
@@ -957,15 +1071,17 @@
         <div class="kc kc-hoverable" style="--c:#FD7F20">
           <span class="kc-pct">{kpi.wait_pct}%</span>
           {#if kd?.wait_pct}<span class="kc-vs" class:vs-good={kd.wait_pct.good} class:vs-bad={!kd.wait_pct.good}>{kd.wait_pct.txt}% vs avg</span>{/if}
-          <span class="kc-lbl">Wait</span>
+          <span class="kc-lbl">Wait <span class="goal-tag">goal ≤ {WB_GOALS.waitMin}m</span></span>
           <div class="kc-meta kc-meta-col">
             <div class="wait-row">
               <span class="wait-tag">Down</span>
               <span class="kc-rate">MTTW <b style="color:#CC0000">{fmtMtx(lossStats.wait.mttwDown)}</b></span>
+              {@render goalChip(goalDelta(lossStats.wait.mttwDown, WB_GOALS.waitMin))}
             </div>
             <div class="wait-row">
               <span class="wait-tag">Setup</span>
               <span class="kc-rate">MTTW <b style="color:#FD7F20">{fmtMtx(lossStats.wait.mttwSetup)}</b></span>
+              {@render goalChip(goalDelta(lossStats.wait.mttwSetup, WB_GOALS.waitMin))}
             </div>
           </div>
           <div class="kc-total" style="color:#FD7F20">Total <b>{fmtMtx(lossStats.wait.totalMin)}</b></div>
@@ -988,12 +1104,13 @@
         <div class="kc kc-hoverable" style="--c:#1D9CE4">
           <span class="kc-pct">{kpi.setup_conv_pct}%</span>
           {#if kd?.setup}<span class="kc-vs" class:vs-good={kd.setup.good} class:vs-bad={!kd.setup.good}>{kd.setup.txt}% vs avg</span>{/if}
-          <span class="kc-lbl">Setup+Conv</span>
+          <span class="kc-lbl">Setup+Conv <span class="goal-tag">goal ≤ {WB_GOALS.setupMin}m</span></span>
           <div class="kc-meta">
             <span class="kc-ev">{lossStats.setup.events} ev</span>
             {#if kd?.setup_events}<span class="kc-ev-delta" class:ev-good={kd.setup_events.good} class:ev-bad={!kd.setup_events.good}>({kd.setup_events.txt} ev)</span>{/if}
             <span class="kc-dot">·</span>
             <span class="kc-rate">MTTR <b>{fmtMtx(lossStats.setup.mttr)}</b></span>
+            {@render goalChip(goalDelta(lossStats.setup.mttr, WB_GOALS.setupMin))}
           </div>
           <div class="kc-total" style="color:#1D9CE4">Total <b>{fmtMtx(lossStats.setup.totalMin)}</b></div>
           {#if top3Setup.length}
@@ -1202,10 +1319,10 @@
   </div>
 
   <!-- ── 7-Day Trend ──────────────────────────────────────────────────────── -->
-  <SevenDayTrend date={selDate} packages={selPackages.join(',')} />
+  <SevenDayTrend date={selDate} packages={selPackages.join(',')} onLoaded={(d) => (trendPayload = d as WbTrendPayload)} />
 
   <!-- ── Job Request / Close by Type ──────────────────────────────────────── -->
-  <JobTrend date={selDate} packages={selPackages.join(',')} />
+  <JobTrend date={selDate} packages={selPackages.join(',')} onLoaded={(d) => (jobDetails = d as WbTrendPayload['shift_details'])} />
 
   <!-- ── Technician Performance ─────────────────────────────────────────── -->
   {#if kpi && techSummary && techList.length > 0}
@@ -1661,6 +1778,11 @@
   .kc-vs { font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 3px; display: inline-block; margin-bottom: 2px; }
   .kc-vs.vs-good { background: #E8F5E9; color: #2E7D32; }
   .kc-vs.vs-bad  { background: #FFEBEE; color: #C62828; }
+  .goal-tag  { font-size: 9px; font-weight: 600; color: var(--color-text-muted); text-transform: none; letter-spacing: 0; margin-left: 4px; }
+  .goal-chip { display: inline-flex; align-items: center; gap: 4px; font-size: 10px; font-weight: 700; border-radius: 10px; padding: 0 6px; white-space: nowrap; }
+  .goal-chip i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; display: inline-block; }
+  .goal-chip.goal-ok  { background: #E8F5E9; color: #2E7D32; }
+  .goal-chip.goal-bad { background: #FFEBEE; color: #C62828; }
   .kc-ev-delta { font-size: 10px; font-weight: 700; margin-left: 3px; }
   .kc-ev-delta.ev-good { color: #2E7D32; }
   .kc-ev-delta.ev-bad  { color: #C62828; }
