@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { base } from '$app/paths'; // BASE_PATH-aware API calls (sub-path deploys)
   import { onMount } from 'svelte';
   import EChart from './EChart.svelte';
   import type { EChartsOption, BarSeriesOption, LineSeriesOption } from 'echarts';
@@ -122,7 +123,7 @@
       if (date) params.set('date', date);
       if (packages) params.set('packages', packages);
 
-      const res = await fetch(`/api/v1/wb/report-7day?${params.toString()}`);
+      const res = await fetch(`${base}/api/v1/wb/report-7day?${params.toString()}`);
       const json = await res.json();
 
       if (json.error) {
